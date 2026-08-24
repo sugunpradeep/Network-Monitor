@@ -4,26 +4,108 @@
 #include <sys/un.h>
 #include <csignal>
 #include <vector>
+#include <filesystem>
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cstring>
 
 struct interfaceConnection {
     int socket = -1;
     std::string interfaceName;
     int pid = -1;
+    std::string mode = common::modes::monitor; // "monitor" or "sniff" -- see common.h
 };
 
 std::vector<interfaceConnection> INTERFACE_CONNECTIONS;
 bool IS_RUNNING = true;
 
+// List the network interfaces available on this device, as seen under /sys/class/net.
+std::vector<std::string> listAvailableInterfaces() {
+    std::vector<std::string> interfaces;
+    for (const auto& entry : std::filesystem::directory_iterator("/sys/class/net")) {
+        interfaces.push_back(entry.path().filename().string());
+    }
+    std::sort(interfaces.begin(), interfaces.end());
+    return interfaces;
+}
+
+// Prompt the user for one interface, accepting either its name or its 1-based number
+// from the availableInterfaces list. Re-prompts until a valid interface is given.
+std::string promptForInterface(const std::vector<std::string>& availableInterfaces, int slot) {
+    while (true) {
+        std::cout << "Interface " << slot << ": ";
+        std::string input;
+        std::cin >> input;
+
+        bool isNumber = !input.empty() && std::all_of(input.begin(), input.end(), [](unsigned char c) { return std::isdigit(c); });
+        if (isNumber) {
+            size_t idx = std::stoul(input);
+            if (idx >= 1 && idx <= availableInterfaces.size()) {
+                return availableInterfaces[idx - 1];
+            }
+        } else if (std::find(availableInterfaces.begin(), availableInterfaces.end(), input) != availableInterfaces.end()) {
+            return input;
+        }
+
+        std::cerr << "ERROR: \"" << input << "\" is not a valid interface. "
+                   << "Choose a number between 1 and " << availableInterfaces.size()
+                   << " from the list above, or type an interface name." << std::endl;
+    }
+}
+
+// Prompt the user to choose intfMonitor's operating mode for one interface:
+// periodic stats monitoring (with auto link recovery), or live packet sniffing.
+// Re-prompts until a valid choice is given.
+std::string promptForMode(const std::string& interfaceName) {
+    while (true) {
+        std::cout << "Mode for " << interfaceName << " (1=Monitor stats, 2=Sniff packets): ";
+        std::string input;
+        std::cin >> input;
+
+        if (input == "1" || input == common::modes::monitor) {
+            return common::modes::monitor;
+        }
+        if (input == "2" || input == common::modes::sniff) {
+            return common::modes::sniff;
+        }
+
+        std::cerr << "ERROR: \"" << input << "\" is not a valid choice. "
+                   << "Enter 1, 2, \"monitor\", or \"sniff\"." << std::endl;
+    }
+}
+
+// Directory containing this running netMonitor executable, so intfMonitor can be found
+// regardless of the working directory netMonitor was launched from.
+std::filesystem::path executableDir() {
+    std::error_code ec;
+    std::filesystem::path exePath = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (ec) {
+        return std::filesystem::current_path();
+    }
+    return exePath.parent_path();
+}
+
 void forkAndExecInterfaceMonitors() {
-    for (int i = 0; i < INTERFACE_CONNECTIONS.size(); i++) {
+    const std::string intfMonitorPath = (executableDir() / "intfMonitor").string();
+    for (size_t i = 0; i < INTERFACE_CONNECTIONS.size(); i++) {
         pid_t pid = fork();
         if (pid == -1) {
             std::cerr << "ERROR: Failed to fork" << std::endl;
             exit(1);
         } else if (pid == 0) {
-            // child process
-            char* args[] = {"./intfMonitor", const_cast<char *>(INTERFACE_CONNECTIONS[i].interfaceName.c_str()), NULL};
+            // child process: exec intfMonitor with the chosen interface + mode
+            char* args[] = {
+                    const_cast<char *>(intfMonitorPath.c_str()),
+                    const_cast<char *>(INTERFACE_CONNECTIONS[i].interfaceName.c_str()),
+                    const_cast<char *>(INTERFACE_CONNECTIONS[i].mode.c_str()),
+                    NULL
+            };
             execvp(args[0], args);
+            // execvp only returns on failure -- without this the child would fall through
+            // and keep running as a duplicate netMonitor process.
+            std::cerr << "ERROR: Failed to exec " << intfMonitorPath << ": " << strerror(errno) << std::endl;
+            _exit(127);
         } else {
             // parent process
             INTERFACE_CONNECTIONS[i].pid = pid;
@@ -35,17 +117,28 @@ int main() {
     // Remove the socket file if it exists
     remove(common::netMonitorSocketPath);
 
+    const std::vector<std::string> availableInterfaces = listAvailableInterfaces();
+    if (availableInterfaces.empty()) {
+        std::cerr << "ERROR: No network interfaces found on this device" << std::endl;
+        exit(1);
+    }
+
+    std::cout << "Available interfaces:" << std::endl;
+    for (size_t i = 0; i < availableInterfaces.size(); i++) {
+        std::cout << "  " << (i + 1) << ". " << availableInterfaces[i] << std::endl;
+    }
+    std::cout << std::endl;
+
     std::cout << "Enter the amount of interfaces to monitor: ";
     int interfaceCount;
     std::cin >> interfaceCount;
 
-    std::cout << "Enter the interface names. " << std::endl;
+    std::cout << "Enter the interface names, or their numbers from the list above." << std::endl;
 
     for (int i = 0; i < interfaceCount; i++) {
-        std::cout << "Interface " << i << ": ";
-        std::string interfaceName;
-        std::cin >> interfaceName;
-        INTERFACE_CONNECTIONS.push_back({-1, interfaceName, -1});
+        std::string interfaceName = promptForInterface(availableInterfaces, i);
+        std::string mode = promptForMode(interfaceName);
+        INTERFACE_CONNECTIONS.push_back({-1, interfaceName, -1, mode});
     }
 
     std::cout << std::endl;
@@ -115,8 +208,10 @@ int main() {
                 maxFd = clientSock;
             }
             INTERFACE_CONNECTIONS[i].socket = clientSock;
-        } else if (strcmp(buffer, common::response::invalidInterface) == 0) {
-            std::cerr << "ERROR: Failed to initialize interface monitor on socket " << clientSock << std::endl;
+        } else if (strcmp(buffer, common::response::invalidInterface) == 0 ||
+                   strcmp(buffer, common::response::initFailed) == 0) {
+            std::cerr << "ERROR: Failed to initialize interface monitor on socket " << clientSock
+                       << " (" << buffer << ")" << std::endl;
             // cleanup
             close(clientSock);
             kill(INTERFACE_CONNECTIONS[i].pid, SIGINT);
@@ -125,11 +220,18 @@ int main() {
         }
     }
 
-    // Initial "Monitor" command to send to each interface monitor before entering the main loop.
+    // Initial "Monitor" command to send to each monitor-mode interface before entering the main loop.
     // when an interfaceMonitor receives this command, it will print the stats, wait for a second, and then return "Monitoring" to this program
     // when this program receives "Monitoring" from an interfaceMonitor, it will send another "Monitor" command to that interfaceMonitor
+    // Sniff-mode interfaces drive themselves (see runSniffLoop in interfaceMonitor.cpp) and
+    // never send/expect "Monitor"/"Monitoring", so they're skipped here.
     for (auto &interfaceConnection : INTERFACE_CONNECTIONS) {
         if (interfaceConnection.socket == -1) {
+            continue;
+        }
+
+        if (interfaceConnection.mode == common::modes::sniff) {
+            std::cout << "Sniffing packets on interface " << interfaceConnection.interfaceName << "..." << std::endl;
             continue;
         }
 
@@ -200,7 +302,9 @@ int main() {
                         }
                     }
 
-                    else if (strcmp(buffer, common::response::done) == 0 || strcmp(buffer, common::response::invalidInterface) == 0) {
+                    else if (strcmp(buffer, common::response::done) == 0 ||
+                             strcmp(buffer, common::response::invalidInterface) == 0 ||
+                             strcmp(buffer, common::response::initFailed) == 0) {
                         // interface monitor is done
                         close(interfaceConnection.socket);
                         FD_CLR(interfaceConnection.socket, &primaryFDSet);

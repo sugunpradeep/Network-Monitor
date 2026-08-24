@@ -8,7 +8,7 @@ ifdef DEBUG
 	CFLAGS += $(DEBUG_FLAGS)
 endif
 
-IntfMonitorSrc = interfaceMonitor.cpp
+IntfMonitorSrc = interfaceMonitor.cpp interfaceStats.cpp linkControl.cpp packetSniffer.cpp netUtil.cpp
 
 netMonitorSrc = networkMonitor.cpp
 
